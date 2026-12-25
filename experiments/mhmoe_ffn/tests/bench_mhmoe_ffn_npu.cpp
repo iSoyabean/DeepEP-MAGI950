@@ -509,7 +509,8 @@ int main(int argc, char** argv)
     bool runProfile = false;
     bool runStageProf = false;
     bool runSeq32k = false;
-    uint32_t magiShared = 0;
+    bool runMagi = false, splitShared = false;
+    uint32_t magiTokens = 129600U;
     bool runHp4Only = false;
     bool randomBench = false;
     bool accOnly = false;
@@ -518,9 +519,21 @@ int main(int argc, char** argv)
     bool skipAcc = false;
     if (argc > 1) deviceId = std::atoi(argv[1]);
     for (int a = 2; a < argc; ++a) {
-        if (std::string(argv[a]) == "--magi-sp4-hp4") magiShared = 32400U;
-        else if (std::string(argv[a]) == "--magi-shared-full") magiShared = 129600U;
-        else if (std::string(argv[a]) == "--diag") diagRoofline = true;
+        if (std::string(argv[a]) == "--magi-sp4-hp4" || std::string(argv[a]) == "--magi-shared-full") {
+            runMagi = true;
+            splitShared = std::string(argv[a]) == "--magi-sp4-hp4";
+        } else if (std::string(argv[a]) == "--magi-tokens") {
+            const std::string value = ++a < argc ? argv[a] : "";
+            // The inverse row map stores signed 32-bit indices for T * 3 * 6 routes.
+            const auto count = !value.empty() && value.size() <= 9 &&
+                               value.find_first_not_of("0123456789") == std::string::npos
+                                   ? std::stoul(value) : 0UL;
+            if (count == 0 || count > INT32_MAX / 18U) {
+                std::cerr << "Invalid --magi-tokens count" << std::endl;
+                return 2;
+            }
+            magiTokens = static_cast<uint32_t>(count);
+        } else if (std::string(argv[a]) == "--diag") diagRoofline = true;
         else if (std::string(argv[a]) == "--profile") runProfile = true;
         else if (std::string(argv[a]) == "--seq32k") runSeq32k = true;
         else if (std::string(argv[a]) == "--hp4") runHp4Only = true;
@@ -542,6 +555,10 @@ int main(int argc, char** argv)
         else if (std::string(argv[a]) == "--skip-acc") skipAcc = true;
     }
 
+    if (splitShared && magiTokens % 4U != 0U) {
+        std::cerr << "HP4 split requires a multiple of four tokens" << std::endl;
+        return 2;
+    }
     ACL_CHECK(aclInit(nullptr));
     ACL_CHECK(aclrtSetDevice(deviceId));
     aclrtStream stream = nullptr;
@@ -550,7 +567,7 @@ int main(int argc, char** argv)
     const uint64_t fftsAddr = 0ULL;
     uint32_t aiCoreCnt = 32U;
     if (rtGetAiCoreCount(&aiCoreCnt) != 0 || aiCoreCnt == 0U) {
-        if (magiShared) {
+        if (runMagi) {
             std::cerr << "Cannot query the device AIC count" << std::endl;
             return 1;
         }
@@ -559,9 +576,10 @@ int main(int argc, char** argv)
     std::cout << "[INFO] Ascend950 single-card benchmark on device=" << deviceId << ", aiCoreCount=" << aiCoreCnt
               << "\n";
 
-    if (magiShared) {
+    if (runMagi) {
         MhMoeFfnConfig cfg;
-        cfg.numTokens = 129600U;
+        cfg.numTokens = magiTokens;
+        const uint32_t magiShared = splitShared ? cfg.numTokens / 4U : cfg.numTokens;
         cfg.headsLocal = 3U;
         cfg.headDim = 256U;
         cfg.numRoutedExperts = 768U;
@@ -573,11 +591,14 @@ int main(int argc, char** argv)
         cfg.sharedHiddenDim = 3072U;
         cfg.tileM = cfg.tileN = 256U;
         cfg.blockDim = aiCoreCnt;
+        std::cout << "[MAGI] tokens=" << cfg.numTokens << ", heads=" << cfg.headsLocal
+                  << ", routed_rows=" << cfg.numTokens * cfg.headsLocal
+                  << ", shared_tokens=" << magiShared << std::endl;
         const auto result = RunCaseOnNpu(cfg, stream, fftsAddr, false, 5, 30, randomBench);
         std::cout << "MAGI-2 3 heads, sharedM=" << magiShared << ", random=" << randomBench
                   << ", AIC=" << aiCoreCnt << ", min_ms=" << result.minMs
                   << ", median_ms=" << result.medianMs << ", mean_ms=" << result.meanMs
-                  << ", p90_ms=" << result.p90Ms << std::endl;
+                  << ", p90_ms=" << result.p90Ms << ", tokens=" << cfg.numTokens << std::endl;
         ACL_CHECK(aclrtDestroyStream(stream));
         ACL_CHECK(aclrtResetDevice(deviceId));
         ACL_CHECK(aclFinalize());
