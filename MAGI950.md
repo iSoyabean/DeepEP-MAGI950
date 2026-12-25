@@ -23,3 +23,32 @@ bash test_magi950.sh 0 32400
 每头独立 256 个专家，合并为 768 个，全局 ID 按 Head 偏移。Top-6 不重复，权重和 4.9。SwiGLU7，中间维 1280。Routed MXFP4，Shared MXFP8 两路宽 3072。split 假设 Shared 在 HP 重排前切分，full 假设 HP 内重复计算。
 
 每种规模分别跑均衡、随机路由，固定合成输入和权重。每组预热 5 次、ACL Event 计时 30 次。只测单卡融合算子，排除跨卡通信、路由器打分、数据生成与拷贝。CPU 参考测试不验证大形状 NPU 输出。结果保存在 build/magi950/results-*/ 下的 summary.csv、环境信息和逐组日志。耗时单位为毫秒。
+
+## 单卡逐核 Profile
+
+需要 CANN 环境中的 msprof 和 Python 3.8+。Python 脚本仅使用标准库。建议独占测试卡，避免其他任务影响采样。
+
+```bash
+# 先跑普通计时，再分别采集均衡和随机路由，Shared 为 8100
+bash profile_magi950.sh 0 32400 split
+
+# 已有支持 --magi-tokens 的可执行文件时可跳过编译
+SKIP_BUILD=1 bash profile_magi950.sh 0 32400 all
+```
+
+参数和 test_magi950.sh 相同。full 的 Shared 等于单卡序列长度。默认 all 会跑 split 和 full。普通计时仍为 5 次预热和 30 次实测。每个用例另起一个进程跑 msprof，使用 sample-based、100 Hz 和 PipeUtilization。Profile 采样覆盖整个进程，可能包含初始化、预热、同步和空闲时间，无法分辨每次短于 10 ms 的调用。对比算子耗时请使用 baseline_ms。
+
+终端会打印逐核表格，最后一行给出 profile.json 的路径。每个结果目录保留 summary.csv、环境信息、各组的 profile-*/msprof.log 和原始 PROF_* 数据。
+
+- cases[] 记录 tokens、shared_tokens、routing、baseline_ms 以及 cores[]。核由 type 和 id 一起标识。launch_aic 为本次启动的 AIC 数量。
+- busy_pct 为 AIC 时间线 Utilization(%) 样本的算术平均，samples 保留时间戳和各采样点。AIV 通常只有流水线数据。缺失忙碌率为 null。
+- pipe_pct 中 mac、vec、scalar、mte1、mte2、mte3 和 fixpipe 表示各类指令的周期占比，单位为百分数。不同流水线可以重叠，不能求和。没有上报的字段省略，终端显示减号。
+- 每个用例的 warnings 标出缺失的时间线或核数差异。仅有 Average 汇总行时不会推算逐核数据。若某组完全没有逐核结果，脚本写出报告并返回非零状态。
+
+保留原始文件后，可在没有 NPU 的机器上重新解析整个结果目录。
+
+```bash
+python3 experiments/mhmoe_ffn/tests/profile_cores.py build/magi950/results-实际目录名
+```
+
+字段定义见 [CANN msprof 性能数据文件参考](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/devaids/Profiling/docs/en/user_guide/profile_data_file_references.md)。

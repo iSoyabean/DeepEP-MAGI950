@@ -24,6 +24,10 @@ if [[ "${SKIP_BUILD:-0}" != 1 ]]; then
     bash build_magi950.sh
 fi
 source ./build_magi950.sh env
+if [[ "${MAGI_PROFILE:-0}" == 1 ]]; then
+    command -v msprof >/dev/null || fail "Missing msprof. Check your CANN profiling tools and PATH."
+    command -v python3 >/dev/null || fail "Profiling needs Python 3.8+"
+fi
 bench="$build/bench_mhmoe_ffn_npu"
 [[ -x "$bench" ]] || fail "Run bash build_magi950.sh first"
 out=$(mktemp -d "$build/results-$(date +%Y%m%d-%H%M%S)-XXXXXX")
@@ -58,3 +62,6 @@ awk -F, '
     NR > 1 {printf "%10d  %-10s  %10.3f  %10.3f  %10.3f\n", $2, $3, $7, $6, $8}
 ' "$out/summary.csv"
 echo "Saved $out/summary.csv"
+if [[ "${MAGI_PROFILE:-0}" == 1 ]]; then
+    python3 experiments/mhmoe_ffn/tests/profile_cores.py "$out" --bench "$bench"
+fi
