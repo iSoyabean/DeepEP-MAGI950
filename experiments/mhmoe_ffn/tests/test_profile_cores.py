@@ -1,48 +1,109 @@
-"""Offline tests for the msprof report reader. No CANN dependency."""
+"""Offline tests for msprof op data and independent SQLite captures."""
 import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
-from profile_cores import parse_case
+from profile_cores import KERNEL, capture, parse_case
 
 
 class TestProfile(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.folder = Path(temp.name)
+        self.root = Path(temp.name)
+        self.folder = self.root / "profile-split-random"
+        self.op = self.folder / "op" / "OPPROF_123" / KERNEL / "0"
+        self.db = self.folder / "db" / "PROF_456" / "msprof_456.db"
         self.row = dict(device="0", tokens="32400", shared_tokens="8100", routing="random",
                         aic="1", mean_ms="8", median_ms="7", p90_ms="10")
+        (self.root / "summary.csv").write_text(",".join(self.row) + "\n" + ",".join(self.row.values()) + "\n")
 
-    def test_separate_core_types_and_counter_units(self):
-        (self.folder / "ai_core_utilization_1.csv").write_text(
-            "Device_id,Core ID,mac_ratio,scalar_ratio,mte2_ratio\n0,Core0,0.25,N/A,0\n0,Average,0.25,N/A,0\n")
-        (self.folder / "ai_vector_core_utilization_1.csv").write_text(
-            "Device_id,Core ID,vec_ratio\n0,Core 0,0.5\n0,Core1,30%\n")
-        events = [{"name": "process_name", "pid": 8, "args": {"name": "AI Core Utilization"}}]
-        for ts, pid in enumerate((8, 8, 9)):
-            events.append({"ph": "C", "name": "Core 0", "pid": pid, "ts": ts,
-                           "args": {"Utilization(%)": 20 * ts}})
-        (self.folder / "msprof_1.json").write_text(json.dumps({"traceEvents": events}))
-        case = parse_case(self.folder, self.row)
-        self.assertFalse(case["warnings"])
+    def create_op(self):
+        self.op.mkdir(parents=True)
+        (self.op / "OpBasicInfo_1.csv").write_text(f"Op Name,Task Duration(us),Block Dim\n{KERNEL},103,1\n")
+        (self.op / "PipeUtilization_1.csv").write_text(
+            "\ufeffblock_id,sub_block_id,aic_time(us),aic_total_cycles,aic_cube_ratio,aic_cube_time(us),"
+            "aic_mte2_ratio,aiv_time(us),aiv_vec_ratio,aiv_mte3_ratio\n"
+            "0,cube0,100,160000,0.65,65,0,NA,NA,NA\n"
+            "0,vector0,NA,NA,NA,NA,NA,90,0.35,0.24\n"
+            "0,vector1,NA,NA,NA,NA,NA,85,40%,NA\n"
+            "Average,NA,NA,NA,NA,NA,NA,NA,NA,NA\n")
+
+    def create_db(self):
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.db)
+        db.executescript("""
+            CREATE TABLE TASK(deviceId, globalTaskId, startNs, endNs);
+            INSERT INTO TASK VALUES (0,5,100,104100),(0,6,50,90);
+            CREATE TABLE COMPUTE_TASK_INFO(globalTaskId,name);
+            INSERT INTO COMPUTE_TASK_INFO VALUES (5,4),(6,3);
+            CREATE TABLE STRING_IDS(id,value);
+            INSERT INTO STRING_IDS VALUES (4,'mhmoe_ffn_cv_kernel'),(3,'other');
+        """)
+        db.close()
+
+    def test_offline_reparse_preserves_database(self):
+        self.create_op()
+        self.create_db()
+        original = self.db.read_bytes()
+        subprocess.run([sys.executable, str(Path(__file__).with_name("profile_cores.py")), str(self.root)],
+                       check=True, capture_output=True)
+        case = json.loads((self.root / "profile.json").read_text())["cases"][0]
+        self.assertEqual(original, self.db.read_bytes())
+        self.assertFalse(case["errors"] + case["warnings"])
         self.assertEqual(case["baseline_ms"], {"avg": 8, "p50": 7, "p90": 10})
         aic, v0, v1 = case["cores"]
-        self.assertEqual(aic["busy_pct"], 10)
-        self.assertEqual(aic["pipe_pct"], {"mac": 25, "mte2": 0})
-        self.assertEqual(v0["pipe_pct"]["vec"], 50)
-        self.assertEqual(v1["pipe_pct"]["vec"], 30)
-        self.assertIsNone(v0["busy_pct"])
+        self.assertEqual(aic["pipe_pct"], {"cube": 65, "mte2": 0})
+        self.assertEqual(aic["pipe_time_us"]["cube"], 65)
+        self.assertEqual(v0["pipe_pct"], {"vec": 35, "mte3": 24})
+        self.assertEqual(v1["pipe_pct"], {"vec": 40})
+        self.assertEqual(v1["sub_block_id"], "vector1")
+        db = case["databases"][0]
+        self.assertEqual(db["task_count"], 2)
+        self.assertEqual([x["duration_us"] for x in db["matching_tasks"]], [104])
 
-    def test_summary_only_and_missing_data(self):
-        self.assertEqual(parse_case(self.folder, self.row)["cores"], [])
-        (self.folder / "ai_core_utilization_1.csv").write_text(
-            "Core ID,mac_ratio\nAverage,0.6\nCore4,NaN\nCore7,0.6\n")
+    def test_reject_wrong_operator_and_ambiguous_capture(self):
+        self.create_op()
+        (self.op / "OpBasicInfo_1.csv").write_text("Op Name\nother_kernel\n")
         case = parse_case(self.folder, self.row)
-        self.assertTrue(case["warnings"])
-        self.assertEqual([c["id"] for c in case["cores"]], [7])
-        self.assertIsNone(case["cores"][0]["busy_pct"])
+        self.assertFalse(case["cores"])
+        self.assertIn("Unexpected operator", str(case["errors"]))
+        (self.op / "PipeUtilization_2.csv").touch()
+        self.assertIn("found 2", str(parse_case(self.folder, self.row)["errors"]))
+
+    def test_missing_db_is_not_silent(self):
+        self.create_op()
+        case = parse_case(self.folder, self.row)
+        self.assertTrue(case["cores"])
+        self.assertIn("msprof*.db", str(case["errors"]))
+
+    def test_commands_and_export_fallback(self):
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd[1] == "op":
+                self.create_op()
+            elif "--export=on" in cmd:
+                self.create_db()
+            else:
+                self.db.parent.mkdir()
+
+        with patch("profile_cores.subprocess.run", side_effect=fake_run):
+            self.assertFalse(capture(self.folder, Path("bench"), self.row, True))
+        op, db, export = commands
+        self.assertEqual(op[:2], ["msprof", "op"])
+        self.assertIn("--launch-skip-before-match=5", op)
+        self.assertIn("--launch-count=1", op)
+        self.assertIn("--random-routing", op)
+        self.assertIn("--aic-mode=task-based", db)
+        self.assertIn("--type=db", export)
+        self.assertFalse(parse_case(self.folder, self.row)["errors"])
 
 
 if __name__ == "__main__":

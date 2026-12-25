@@ -26,29 +26,40 @@ bash test_magi950.sh 0 32400
 
 ## 单卡逐核 Profile
 
-需要 CANN 环境中的 msprof 和 Python 3.8+。Python 脚本仅使用标准库。建议独占测试卡，避免其他任务影响采样。
+需要 CANN 的 `msprof`、`msprof op` 和 Python 3.8+（含标准库 sqlite3）。建议独占一张卡。
 
 ```bash
-# 先跑普通计时，再分别采集均衡和随机路由，Shared 为 8100
-bash profile_magi950.sh 0 32400 split
+# 已有支持 --magi-tokens 的 benchmark 时，无需重新编译
+SKIP_BUILD=1 bash profile_magi950.sh 0 32400 split
 
-# 已有支持 --magi-tokens 的可执行文件时可跳过编译
-SKIP_BUILD=1 bash profile_magi950.sh 0 32400 all
+# 首次编译或要比较两种 Shared 切分方式时
+bash profile_magi950.sh 0 32400 all
 ```
 
-参数和 test_magi950.sh 相同。full 的 Shared 等于单卡序列长度。默认 all 会跑 split 和 full。普通计时仍为 5 次预热和 30 次实测。每个用例另起一个进程跑 msprof，使用 sample-based、100 Hz 和 PipeUtilization。Profile 采样覆盖整个进程，可能包含初始化、预热、同步和空闲时间，无法分辨每次短于 10 ms 的调用。对比算子耗时请使用 baseline_ms。
+参数沿用 test_magi950.sh。split 在 T=32400 时共享分支为 8100，full 为 32400。每种规模都测均衡和随机路由。每个用例独立执行三次，使用相同的合成数据和路由种子。
 
-终端会打印逐核表格，最后一行给出 profile.json 的路径。每个结果目录保留 summary.csv、环境信息、各组的 profile-*/msprof.log 和原始 PROF_* 数据。
+1. 普通计时预热 5 次，测 30 次。用 `baseline_ms` 的 avg、p50、p90 对比时延。
+2. `msprof op --aic-metrics=PipeUtilization --launch-skip-before-match=5 --launch-count=1` 采集单个 FFN。专用 benchmark 只启动该算子。采集工具可能重放该次调用。脚本保留完整 OPPROF 目录，解析 PipeUtilization CSV 并核对可用的 OpBasicInfo。
+3. 普通 msprof 另跑一次 task-based 采集，保留 PROF 目录和官方 msprof_*.db。若没有自动生成 DB，脚本再执行 msprof --export=on --type=db。以只读方式查询 TASK、COMPUTE_TASK_INFO 和 STRING_IDS，记录匹配的 FFN 任务，包括预热。它们和步骤 2 来自不同进程，不能按时间戳或任务 ID 直接对应。
 
-- cases[] 记录 tokens、shared_tokens、routing、baseline_ms 以及 cores[]。核由 type 和 id 一起标识。launch_aic 为本次启动的 AIC 数量。
-- busy_pct 为 AIC 时间线 Utilization(%) 样本的算术平均，samples 保留时间戳和各采样点。AIV 通常只有流水线数据。缺失忙碌率为 null。
-- pipe_pct 中 mac、vec、scalar、mte1、mte2、mte3 和 fixpipe 表示各类指令的周期占比，单位为百分数。不同流水线可以重叠，不能求和。没有上报的字段省略，终端显示减号。
-- 每个用例的 warnings 标出缺失的时间线或核数差异。仅有 Average 汇总行时不会推算逐核数据。若某组完全没有逐核结果，脚本写出报告并返回非零状态。
+结果在 `build/magi950/results-*/`。每个 profile-<切分>-<路由> 文件夹都保留以下内容。
 
-保留原始文件后，可在没有 NPU 的机器上重新解析整个结果目录。
+- `op/` 下的 OPPROF 原始结果包括 dump、CSV 和工具生成的 visualize_data.bin 等文件。
+- `db/` 下保存 PROF 原始数据和 msprof_*.db，可用于 MindStudio Insight。
+- `op.log`、`db.log` 记录实际命令和工具输出。
+
+外层 `profile.json` 覆盖本轮所有用例。按 `cases[].folder` 定位目录，`pipe_source` 和 `databases[].file` 是其下的相对路径。
+
+- `cores[]` 保留逻辑 block_id 和 sub_block_id。一次混合调用中每个 block 预期有一个 cube0 和两个向量子块 vector0、vector1。这些编号无法确定跨次调用的物理核身份。
+- `time_us` 和 `total_cycles` 是对应执行单元的时间和周期数。`pipe_pct` 为各流水线指令周期占本单元总周期的百分比。`pipe_time_us` 为相应指令耗时。Cube、Vector 和搬运可以重叠，不能将各项相加当作整体忙碌率。缺失值显示为减号。
+- `databases[].matching_tasks` 来自独立 DB，`cores[]` 来自单算子 CSV。检查 warnings 和 errors 判断采集是否完整。缺 DB 或逐核数据时，脚本保留可解析部分并以非零状态退出。
+
+重新解析整轮结果时，保留 summary.csv 及上述目录。无需 CANN 或 NPU。
 
 ```bash
 python3 experiments/mhmoe_ffn/tests/profile_cores.py build/magi950/results-实际目录名
 ```
 
-字段定义见 [CANN msprof 性能数据文件参考](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/devaids/Profiling/docs/en/user_guide/profile_data_file_references.md)。
+本版使用 schema_version 2。旧版 100 Hz 结果需用提交 7ce4fdf 的解析器。
+
+参考 [msOpProf 官方指南](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/devaids/optool/docs/en/user_guide/msopprof_user_guide.md) 和 [msprof 官方输出说明](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/devaids/Profiling/docs/en/user_guide/profile_data_file_references.md)。
