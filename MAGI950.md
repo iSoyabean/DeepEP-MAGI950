@@ -1,0 +1,21 @@
+# MAGI-2-Preview 单卡 FFN 性能测试
+
+在 Linux 950PR 机器上准备兼容的驱动和固件、CANN Toolkit（上游使用 9.2.1，包含 bisheng、AscendC、ACL）、Git、Bash、CMake 3.20+、Make、C++17 编译器。原算子目标为 dav-3510，950PR 兼容性和耗时需上机验证。建议预留 8 GiB 可用设备内存。无需 PyTorch、模型文件或视频。
+
+```bash
+git clone -b magi950 https://github.com/iSoyabean/DeepEP-MAGI950.git
+cd DeepEP-MAGI950
+bash test_magi950.sh 0
+```
+
+默认从 /usr/local/Ascend/cann/set_env.sh 加载环境。自定义安装可先 export CANN_ENV=/path/to/set_env.sh。首次构建自动拉取仓库指定的 third-party/catlass 子模块，离线可 export CATLASS_ROOT=/path/to/catlass，使用提交 2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1。
+
+- bash build_magi950.sh 单独编译并跑 CPU 参考测试。JOBS 默认 4。
+- bash build_magi950.sh check 检查已有依赖并配置 CMake。
+- bash build_magi950.sh cpu 只跑 CPU 参考测试，无需 CANN。
+- bash test_magi950.sh 0 split 只测 Shared 32400。full 只测 129600。默认 all 覆盖两种。
+- SKIP_BUILD=1 bash test_magi950.sh 0 复用已有编译产物。
+
+单层全局 518400 tokens，SP4 × HP4。单卡 129600 × 3 个本地 Head，D=256。每头独立 256 个专家，合并为 768 个，全局 ID 按 Head 偏移。Top-6 不重复，权重和 4.9。SwiGLU7，中间维 1280。Routed MXFP4，Shared MXFP8 两路宽 3072。split 假设 Shared 在 HP 重排前切分，full 假设 HP 内重复计算。
+
+每种规模分别跑均衡、随机路由，固定合成输入和权重。每组预热 5 次、ACL Event 计时 30 次。只测单卡融合算子，排除跨卡通信、路由器打分、数据生成与拷贝。CPU 参考测试不验证大形状 NPU 输出。结果保存在 build/magi950/results-*/ 下的 summary.csv、环境信息和逐组日志。耗时单位为毫秒。
