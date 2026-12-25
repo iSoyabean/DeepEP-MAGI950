@@ -122,7 +122,28 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
     std::normal_distribution<float> dist(0.0F, 0.5F);
 
     // Balanced routing (or random distinct top-k routing when randomRouting == true)
-    if (randomRouting) {
+    if (cfg.headsLocal == 3U && E == 768U && k == 6U) {
+        // Token-major [T, 3, 256]. Each head has a disjoint expert bank.
+        std::uniform_int_distribution<int32_t> expert(0, 255);
+        std::uniform_real_distribution<float> weight(0.1F, 1.0F);
+        for (uint32_t r = 0; r < mTotal; ++r) {
+            const int32_t offset = (r % 3U) * 256U;
+            const size_t start = static_cast<size_t>(r) * k;
+            float sum = 0;
+            for (uint32_t j = 0; j < k; ++j) {
+                int32_t id = offset + ((r / 3U * k + j) % 256U);
+                if (randomRouting) {
+                    auto first = hIds.begin() + start;
+                    do { id = offset + expert(rng); }
+                    while (std::find(first, first + j, id) != first + j);
+                }
+                hIds[start + j] = id;
+                hWts[start + j] = randomRouting ? weight(rng) : 1.0F;
+                sum += hWts[start + j];
+            }
+            for (uint32_t j = 0; j < k; ++j) hWts[start + j] *= 4.9F / sum;
+        }
+    } else if (randomRouting) {
         std::uniform_int_distribution<uint32_t> eDist(0U, E - 1U);
         std::uniform_real_distribution<float> wDist(0.1F, 1.0F);
         for (uint32_t r = 0U; r < mTotal; ++r) {
@@ -285,7 +306,7 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
         std::vector<double> sorted = timesMs;
         std::sort(sorted.begin(), sorted.end());
         res.minMs = sorted.front();
-        res.medianMs = sorted[sorted.size() / 2];
+        res.medianMs = (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]) / 2.0;
         double sum = 0.0;
         for (double v : timesMs) sum += v;
         res.meanMs = sum / static_cast<double>(timesMs.size());
@@ -485,6 +506,7 @@ int main(int argc, char** argv)
     bool runProfile = false;
     bool runStageProf = false;
     bool runSeq32k = false;
+    uint32_t magiShared = 0;
     bool runHp4Only = false;
     bool randomBench = false;
     bool accOnly = false;
@@ -493,7 +515,9 @@ int main(int argc, char** argv)
     bool skipAcc = false;
     if (argc > 1) deviceId = std::atoi(argv[1]);
     for (int a = 2; a < argc; ++a) {
-        if (std::string(argv[a]) == "--diag") diagRoofline = true;
+        if (std::string(argv[a]) == "--magi-sp4-hp4") magiShared = 32400U;
+        else if (std::string(argv[a]) == "--magi-shared-full") magiShared = 129600U;
+        else if (std::string(argv[a]) == "--diag") diagRoofline = true;
         else if (std::string(argv[a]) == "--profile") runProfile = true;
         else if (std::string(argv[a]) == "--seq32k") runSeq32k = true;
         else if (std::string(argv[a]) == "--hp4") runHp4Only = true;
@@ -523,10 +547,38 @@ int main(int argc, char** argv)
     const uint64_t fftsAddr = 0ULL;
     uint32_t aiCoreCnt = 32U;
     if (rtGetAiCoreCount(&aiCoreCnt) != 0 || aiCoreCnt == 0U) {
+        if (magiShared) {
+            std::cerr << "Cannot query the device AIC count" << std::endl;
+            return 1;
+        }
         aiCoreCnt = 32U;
     }
-    std::cout << "[INFO] Ascend950DT single-card benchmark on device=" << deviceId << ", aiCoreCount=" << aiCoreCnt
+    std::cout << "[INFO] Ascend950 single-card benchmark on device=" << deviceId << ", aiCoreCount=" << aiCoreCnt
               << "\n";
+
+    if (magiShared) {
+        MhMoeFfnConfig cfg;
+        cfg.numTokens = 129600U;
+        cfg.headsLocal = 3U;
+        cfg.headDim = 256U;
+        cfg.numRoutedExperts = 768U;
+        cfg.topK = 6U;
+        cfg.expertInterDim = cfg.sharedInterDim = 1280U;
+        cfg.activation = ActivationType::SWIGLU7;
+        cfg.numSharedExperts = 2U;
+        cfg.sharedNumTokens = magiShared;
+        cfg.sharedHiddenDim = 3072U;
+        cfg.tileM = cfg.tileN = 256U;
+        cfg.blockDim = aiCoreCnt;
+        const auto result = RunCaseOnNpu(cfg, stream, fftsAddr, false, 5, 30, randomBench);
+        std::cout << "MAGI-2 3 heads, sharedM=" << magiShared << ", random=" << randomBench
+                  << ", AIC=" << aiCoreCnt << ", min_ms=" << result.minMs
+                  << ", median_ms=" << result.medianMs << ", mean_ms=" << result.meanMs << std::endl;
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(deviceId));
+        ACL_CHECK(aclFinalize());
+        return 0;
+    }
 
     if (runStageProf) {
         for (uint32_t mode : {101U, 102U, 0U}) {
