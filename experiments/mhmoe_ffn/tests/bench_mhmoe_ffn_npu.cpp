@@ -61,6 +61,7 @@ struct NpuRunResult {
     double minMs = 0.0;
     double medianMs = 0.0;
     double meanMs = 0.0;
+    double p90Ms = 0.0;
     double cosVsQuantRef = 0.0;
     double relL2VsQuantRef = 0.0;
     double maxAbsDiff = 0.0;
@@ -306,6 +307,8 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
         std::vector<double> sorted = timesMs;
         std::sort(sorted.begin(), sorted.end());
         res.minMs = sorted.front();
+        // Nearest rank: ceil(0.9 * N), excluding the warmup launches.
+        res.p90Ms = sorted[sorted.size() - sorted.size() / 10 - 1];
         res.medianMs = (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]) / 2.0;
         double sum = 0.0;
         for (double v : timesMs) sum += v;
@@ -573,7 +576,8 @@ int main(int argc, char** argv)
         const auto result = RunCaseOnNpu(cfg, stream, fftsAddr, false, 5, 30, randomBench);
         std::cout << "MAGI-2 3 heads, sharedM=" << magiShared << ", random=" << randomBench
                   << ", AIC=" << aiCoreCnt << ", min_ms=" << result.minMs
-                  << ", median_ms=" << result.medianMs << ", mean_ms=" << result.meanMs << std::endl;
+                  << ", median_ms=" << result.medianMs << ", mean_ms=" << result.meanMs
+                  << ", p90_ms=" << result.p90Ms << std::endl;
         ACL_CHECK(aclrtDestroyStream(stream));
         ACL_CHECK(aclrtResetDevice(deviceId));
         ACL_CHECK(aclFinalize());
