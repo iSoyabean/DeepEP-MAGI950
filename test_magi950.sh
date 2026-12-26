@@ -63,5 +63,5 @@ awk -F, '
 ' "$out/summary.csv"
 echo "Saved $out/summary.csv"
 if [[ "${MAGI_PROFILE:-0}" == 1 ]]; then
-    python3 experiments/mhmoe_ffn/tests/profile_cores.py "$out" --bench "$bench"
+    python3 experiments/mhmoe_ffn/tests/profile_cores.py "$out" --bench "$bench" --timeline "${MAGI_TIMELINE:-pipe}"
 fi

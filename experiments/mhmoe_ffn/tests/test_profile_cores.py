@@ -82,6 +82,40 @@ class TestProfile(unittest.TestCase):
         self.assertTrue(case["cores"])
         self.assertIn("msprof*.db", str(case["errors"]))
 
+    def test_timeline_is_separate_and_reports_loss(self):
+        self.create_db()
+        self.create_op()
+        dest = self.folder / "pipe" / "OPPROF_789"
+        dest.mkdir(parents=True)
+        (dest / "OpBasicInfo.csv").write_text(f"Op Name\n{KERNEL}\n")
+        path = dest / "trace.json"
+        path.write_text(json.dumps({"traceEvents": [{"ph": "X", "dur": 1, "tid": "CUBE"}]}))
+        (self.folder / "pipe.log").write_text("[WARN] core4.cubecore0 has data loss\n")
+        case = parse_case(self.folder, self.row)
+        self.assertFalse(case["errors"])
+        self.assertIn("data loss", str(case["warnings"]))
+        self.assertEqual(case["timelines"]["PipeTimeline"],
+                         {"file": "pipe/OPPROF_789/trace.json", "events": 1})
+        for bad in ("", "{}", '{"traceEvents":[]}', '{"traceEvents":[{"ph":"M"}]}'):
+            path.write_text(bad)
+            case = parse_case(self.folder, self.row)
+            self.assertIn("Invalid PipeTimeline", str(case["errors"]))
+            self.assertEqual(len(case["cores"]), 3)
+        path.unlink()
+        self.assertIn("found 0", str(parse_case(self.folder, self.row)["errors"]))
+
+    def test_timeline_commands(self):
+        with patch("profile_cores.subprocess.run") as run:
+            self.assertFalse(capture(self.folder, Path("bench"), self.row, True, "both"))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[2] for cmd in commands if cmd[1] == "op"],
+                         ["--aic-metrics=" + metric for metric in
+                          ("PipeUtilization", "PipeTimeline", "InstrTimeline")])
+        for cmd in commands[-2:]:
+            self.assertIn("--launch-count=1", cmd)
+            self.assertIn("--launch-skip-before-match=5", cmd)
+            self.assertEqual(cmd[-3:], ["--magi-tokens", "32400", "--random-routing"])
+
     def test_commands_and_export_fallback(self):
         commands = []
 
